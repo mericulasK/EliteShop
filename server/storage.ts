@@ -7,6 +7,7 @@ import {
   type OrderWithItems, type ProductWithReviews, type UserWithStats
 } from "@shared/schema";
 import { db } from "./db";
+import { hashPassword, toSafeUser, verifyPassword } from "./password";
 import { eq, and, or, ilike, desc, count, sum, sql } from "drizzle-orm";
 
 export interface StorageInterface {
@@ -52,7 +53,7 @@ export interface StorageInterface {
   getOrder(id: number): Promise<OrderWithItems | undefined>;
   getOrdersBySeller(sellerId: number): Promise<OrderWithItems[]>;
   getAllOrdersWithItems(): Promise<OrderWithItems[]>;
-  createOrder(order: InsertOrder, items: InsertOrderItem[]): Promise<Order>;
+  createOrder(order: InsertOrder, items: Omit<InsertOrderItem, "orderId">[]): Promise<Order>;
   updateOrderStatus(id: number, status: string): Promise<Order | undefined>;
 
   // Reviews
@@ -91,6 +92,8 @@ export class MemStorage implements StorageInterface {
   private activityLogs: Map<number, ActivityLog>;
   private cmsPages: Map<number, CmsPage>;
   
+  private readonly unknownUserHash = hashPassword("");
+
   private currentUserId: number;
   private currentCategoryId: number;
   private currentProductId: number;
@@ -266,7 +269,8 @@ export class MemStorage implements StorageInterface {
     demoUsers.forEach(userData => {
       const user: User = {
         id: this.currentUserId++,
-        ...userData
+        ...userData,
+        password: hashPassword(userData.password)
       };
       this.users.set(user.id, user);
     });
@@ -812,6 +816,7 @@ export class MemStorage implements StorageInterface {
     const user: User = { 
       ...insertUser, 
       id,
+      password: hashPassword(insertUser.password),
       role: insertUser.role || "customer",
       profileImage: insertUser.profileImage || null,
       phone: insertUser.phone || null,
@@ -832,17 +837,21 @@ export class MemStorage implements StorageInterface {
 
   async authenticateUser(email: string, password: string): Promise<User | undefined> {
     const user = await this.getUserByEmail(email);
-    if (user && user.password === password) {
-      return user;
-    }
-    return undefined;
+    // Unknown emails do the same work, so response time does not reveal which accounts exist
+    const valid = verifyPassword(password, user?.password ?? this.unknownUserHash);
+    return user && valid ? user : undefined;
   }
 
   async updateUser(id: number, updates: Partial<User>): Promise<User | undefined> {
     const user = this.users.get(id);
     if (!user) return undefined;
     
-    const updatedUser = { ...user, ...updates, updatedAt: new Date() };
+    const updatedUser = {
+      ...user,
+      ...updates,
+      password: updates.password ? hashPassword(updates.password) : user.password,
+      updatedAt: new Date()
+    };
     this.users.set(id, updatedUser);
     return updatedUser;
   }
@@ -1113,7 +1122,7 @@ export class MemStorage implements StorageInterface {
     // Get user information
     const user = this.users.get(order.userId);
     
-    return { ...order, items, user };
+    return { ...order, items, user: user && toSafeUser(user) };
   }
 
   async getOrdersBySeller(sellerId: number): Promise<OrderWithItems[]> {
@@ -1135,7 +1144,7 @@ export class MemStorage implements StorageInterface {
     return ordersWithItems.filter(Boolean) as OrderWithItems[];
   }
 
-  async createOrder(order: InsertOrder, items: InsertOrderItem[]): Promise<Order> {
+  async createOrder(order: InsertOrder, items: Omit<InsertOrderItem, "orderId">[]): Promise<Order> {
     const orderId = this.currentOrderId++;
     const newOrder: Order = {
       ...order,

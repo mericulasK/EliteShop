@@ -1,6 +1,7 @@
 import { db } from "./db";
 import { categories, products, users } from "@shared/schema";
 import { eq } from "drizzle-orm";
+import { hashPassword } from "./password";
 
 export async function seedDatabase() {
   console.log("Seeding database...");
@@ -92,7 +93,10 @@ export async function seedDatabase() {
     }
   ];
 
-  const insertedUsers = await db.insert(users).values(demoUsers).returning();
+  const insertedUsers = await db
+    .insert(users)
+    .values(demoUsers.map((user) => ({ ...user, password: hashPassword(user.password) })))
+    .returning();
   console.log(`Created ${insertedUsers.length} demo users`);
 
   // Create categories
