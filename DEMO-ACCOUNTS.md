@@ -2,7 +2,7 @@
 
 Bu dokümanda sitenizin test edilmesi için kullanılabilecek demo hesap bilgileri bulunmaktadır.
 
-**🌟 Tüm demo hesapları aktif olarak çalışmaktadır ve giriş yapılabilir.**
+> ⚠️ **Bu hesaplar yalnız geliştirmede (`npm run dev`) vardır.** Parolaları herkese açık olduğu için yayında (`npm start`) oluşturulmazlar. Yayındaki yönetici hesabı `.env` dosyasındaki `ADMIN_EMAIL` ve `ADMIN_PASSWORD` ile açılır; bu değerler eksikse site başlamaz.
 
 ## 🚀 Hızlı Test
 

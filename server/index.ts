@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express, { type Request, Response, NextFunction } from "express";
+import { isDevelopment } from "./environment";
 import { registerRoutes } from "./routes";
 import { setupVite, serveStatic, log } from "./vite";
 
@@ -95,10 +96,12 @@ app.use((req, res, next) => {
     });
   });
   
-  server.listen(Number(port), '0.0.0.0', () => {
+  // Demo passwords are public, so the development server is reachable from this computer only
+  const host = isDevelopment() ? '127.0.0.1' : '0.0.0.0';
+  server.listen(Number(port), host, () => {
     log(`serving on port ${port}`);
     log(`Local: http://localhost:${port}`);
-    log(`Network: http://0.0.0.0:${port}`);
+    if (!isDevelopment()) log(`Network: http://0.0.0.0:${port}`);
     log(`Environment: ${process.env.NODE_ENV}`);
   });
 })();
