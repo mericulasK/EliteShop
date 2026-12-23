@@ -224,6 +224,7 @@ export const insertCmsPageSchema = createInsertSchema(cmsPages).omit({
 export type InsertUser = z.infer<typeof insertUserSchema>;
 export type LoginUser = z.infer<typeof loginSchema>;
 export type User = typeof users.$inferSelect;
+export type SafeUser = Omit<User, "password">;
 
 export type InsertCategory = z.infer<typeof insertCategorySchema>;
 export type Category = typeof categories.$inferSelect;
@@ -259,7 +260,7 @@ export type CartItemWithProduct = CartItem & {
 
 export type OrderWithItems = Order & {
   items: (OrderItem & { product: Product })[];
-  user?: User;
+  user?: SafeUser;
 };
 
 export type ProductWithReviews = Product & {

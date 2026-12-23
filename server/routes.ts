@@ -1,21 +1,154 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
+import { randomUUID } from "node:crypto";
 import { storage } from "./storage";
 import { seedDatabase } from "./seed";
-import { insertProductSchema, insertCategorySchema, insertCartItemSchema, insertUserSchema } from "@shared/schema";
+import {
+  currentUser, registerAuthRoutes, requireApprovedSeller, requireAuth, requireRole, requireSelfOrAdmin, setupAuth,
+} from "./auth";
+import { toSafeUser } from "./password";
+import { insertProductSchema, insertUserSchema, type InsertOrderItem } from "@shared/schema";
+import type { Request, Response } from "express";
 import { z } from "zod";
 
-// Authentication middleware
-function requireAuth(req: any, res: any, next: any) {
-  if (!req.session?.user) {
-    return res.status(401).json({ message: "Authentication required" });
+const text = (max: number) => z.string().trim().max(max);
+
+// Fields a user may change on their own account. Role, approval, email and password are not among them.
+const profileInput = z.object({
+  firstName: text(100).min(1),
+  lastName: text(100).min(1),
+  phone: text(30).nullable(),
+  address: text(500).nullable(),
+  profileImage: text(2000).nullable(),
+  companyName: text(200).nullable(),
+  companyLogo: text(2000).nullable(),
+}).partial();
+
+const adminUserInput = profileInput.extend({
+  email: z.string().trim().email().max(254).optional(),
+  username: text(50).min(1).optional(),
+  role: z.enum(["admin", "seller", "customer"]).optional(),
+  isApproved: z.boolean().nullable().optional(),
+  password: z.union([z.literal("").transform(() => undefined), z.string().min(8).max(200)]).optional(),
+});
+
+const price = z.coerce.number().positive().max(1_000_000).transform((value) => value.toFixed(2));
+
+// Unknown keys are dropped, so id, sellerId, rating and reviewCount cannot be set by the seller
+const sellerProductInput = z.object({
+  name: text(200).min(1),
+  description: text(5000).nullish(),
+  price,
+  originalPrice: price.nullish(),
+  image: text(2000).nullish(),
+  images: z.array(text(2000)).max(20).nullish(),
+  category: text(100).min(1).optional(),
+  categoryId: z.coerce.number().int().positive().nullish(),
+  brand: text(100).nullish(),
+  color: text(100).nullish(),
+  size: text(100).nullish(),
+  material: text(100).nullish(),
+  dimensions: text(100).nullish(),
+  stock: z.coerce.number().int().min(0).optional(),
+  stockQuantity: z.coerce.number().int().min(0).optional(),
+  inStock: z.boolean().optional(),
+  featured: z.boolean().optional(),
+  isNew: z.boolean().optional(),
+  isOnSale: z.boolean().optional(),
+  sale: z.boolean().optional(),
+  discount: z.coerce.number().int().min(0).max(100).nullish(),
+  tags: z.array(text(50)).max(50).nullish(),
+});
+
+const promotionInput = z.object({
+  name: text(200).min(1).optional(),
+  title: text(200).min(1).optional(),
+  description: text(2000).nullish(),
+  discountType: z.enum(["percentage", "fixed"]),
+  discountValue: price,
+  startDate: z.coerce.date(),
+  endDate: z.coerce.date(),
+  isActive: z.boolean().optional(),
+});
+
+const reviewInput = z.object({
+  productId: z.coerce.number().int().positive(),
+  rating: z.coerce.number().int().min(1).max(5),
+  comment: text(2000).nullish(),
+});
+
+const cartInput = z.object({
+  productId: z.number().int().positive(),
+  quantity: z.number().int().min(1).max(999).default(1),
+});
+
+const orderInput = z.object({
+  items: z.array(z.object({
+    productId: z.number().int().positive(),
+    quantity: z.number().int().min(1).max(999),
+  })).min(1).max(100),
+  shippingAddress: z.record(text(200)),
+  paymentMethod: text(50).min(1),
+  orderNotes: text(1000).nullish(),
+});
+
+function badRequest(res: Response, error: z.ZodError, message: string) {
+  return res.status(400).json({ message, errors: error.errors });
+}
+
+// Same rules as the checkout page: free shipping over $100, 8% tax
+function orderTotal(subtotal: number) {
+  const shipping = subtotal > 100 ? 0 : 9.99;
+  return (subtotal + shipping + subtotal * 0.08).toFixed(2);
+}
+
+// The cart belongs to the session; ids sent by the client are ignored
+async function ownCartItem(req: Request) {
+  if (!req.session.cartId) return undefined;
+  const items = await storage.getCartItems(req.session.cartId);
+  return items.find((item) => item.id === Number(req.params.id));
+}
+
+async function ownProduct(req: Request, res: Response) {
+  const product = await storage.getProduct(Number(req.params.productId));
+  const user = currentUser(res);
+  return product && (user.role === "admin" || product.sellerId === user.id) ? product : undefined;
+}
+
+async function ownOrder(req: Request, res: Response) {
+  const order = await storage.getOrder(Number(req.params.id));
+  const user = currentUser(res);
+  return order && (user.role === "admin" || order.userId === user.id) ? order : undefined;
+}
+
+async function createReview(req: Request, res: Response) {
+  try {
+    const input = reviewInput.safeParse(req.body);
+    if (!input.success) return badRequest(res, input.error, "Invalid review data");
+    const product = await storage.getProduct(input.data.productId);
+    if (!product) return res.status(404).json({ message: "Product not found" });
+
+    res.json(await storage.createReview({
+      ...input.data,
+      userId: currentUser(res).id,
+      sellerId: product.sellerId || 1, // Default to first seller if no sellerId
+    }));
+  } catch (error) {
+    res.status(500).json({ message: "Failed to create review" });
   }
-  next();
 }
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  setupAuth(app);
+  registerAuthRoutes(app);
+
+  // Whole areas are closed by default; ownership is checked on each route below
+  app.use("/api/admin", requireRole("admin"));
+  app.use("/api/seller", requireRole("seller", "admin"));
+  app.use("/api/customer", requireAuth);
+
   // Seed Database
-  app.post("/api/seed", async (req, res) => {
+  app.post("/api/seed", requireRole("admin"), async (req, res) => {
     try {
       await seedDatabase();
       res.json({ message: "Database seeded successfully" });
@@ -116,7 +249,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get("/api/admin/users", async (req, res) => {
     try {
       const users = await storage.getAllUsers();
-      res.json(users);
+      res.json(users.map(toSafeUser));
     } catch (error) {
       res.status(500).json({ message: "Failed to fetch users" });
     }
@@ -126,7 +259,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     try {
       const userData = insertUserSchema.parse(req.body);
       const user = await storage.createUser(userData);
-      res.json(user);
+      res.json(toSafeUser(user));
     } catch (error) {
       if (error instanceof z.ZodError) {
         res.status(400).json({ message: "Invalid user data", errors: error.errors });
@@ -139,12 +272,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.put("/api/admin/users/:id", async (req, res) => {
     try {
       const id = parseInt(req.params.id);
-      const updates = req.body;
-      const user = await storage.updateUser(id, updates);
+      const input = adminUserInput.safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid user data");
+      const user = await storage.updateUser(id, input.data);
       if (!user) {
         return res.status(404).json({ message: "User not found" });
       }
-      res.json(user);
+      res.json(toSafeUser(user));
     } catch (error) {
       res.status(500).json({ message: "Failed to update user" });
     }
@@ -189,7 +323,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   app.get("/api/admin/seller-applications", async (req, res) => {
     try {
       const sellers = await storage.getUsersByRole("seller");
-      res.json(sellers);
+      res.json(sellers.map(toSafeUser));
     } catch (error) {
       res.status(500).json({ message: "Failed to fetch seller applications" });
     }
@@ -257,7 +391,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Seller Routes
-  app.get("/api/seller/stats/:sellerId", async (req, res) => {
+  app.get("/api/seller/stats/:sellerId", requireSelfOrAdmin("sellerId"), async (req, res) => {
     try {
       const sellerId = parseInt(req.params.sellerId);
       const products = await storage.getProductsBySeller(sellerId);
@@ -275,7 +409,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/seller/products/:sellerId", async (req, res) => {
+  app.get("/api/seller/products/:sellerId", requireSelfOrAdmin("sellerId"), async (req, res) => {
     try {
       const sellerId = parseInt(req.params.sellerId);
       const products = await storage.getProductsBySeller(sellerId);
@@ -285,7 +419,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/seller/orders/:sellerId", async (req, res) => {
+  app.get("/api/seller/orders/:sellerId", requireSelfOrAdmin("sellerId"), async (req, res) => {
     try {
       const sellerId = parseInt(req.params.sellerId);
       const orders = await storage.getOrdersBySeller(sellerId);
@@ -295,7 +429,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/seller/reviews/:sellerId", async (req, res) => {
+  app.get("/api/seller/reviews/:sellerId", requireSelfOrAdmin("sellerId"), async (req, res) => {
     try {
       const sellerId = parseInt(req.params.sellerId);
       const reviews = await storage.getReviews(undefined, sellerId);
@@ -306,47 +440,61 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Seller product management
-  app.post("/api/seller/products", async (req, res) => {
+  app.post("/api/seller/products", requireApprovedSeller, async (req, res) => {
     try {
-      const product = await storage.createProduct(req.body);
+      const input = sellerProductInput.safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid product data");
+      const { stock, ...data } = input.data;
+      const category = data.category ?? (data.categoryId ? (await storage.getCategory(data.categoryId))?.name : undefined);
+      if (!category) return res.status(400).json({ message: "A valid category is required" });
+
+      const product = await storage.createProduct({
+        ...data,
+        category,
+        stockQuantity: data.stockQuantity ?? stock,
+        sellerId: currentUser(res).id,
+      });
       res.json(product);
     } catch (error) {
       res.status(500).json({ message: "Failed to create product" });
     }
   });
 
-  app.put("/api/seller/products/:productId", async (req, res) => {
+  app.put("/api/seller/products/:productId", requireApprovedSeller, async (req, res) => {
     try {
-      const productId = parseInt(req.params.productId);
-      const product = await storage.updateProduct(productId, req.body);
+      const input = sellerProductInput.partial().safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid product data");
+      const product = await ownProduct(req, res);
       if (!product) {
         return res.status(404).json({ message: "Product not found" });
       }
-      res.json(product);
+      const { stock, ...updates } = input.data;
+      res.json(await storage.updateProduct(product.id, stock === undefined ? updates : { stockQuantity: stock, ...updates }));
     } catch (error) {
       res.status(500).json({ message: "Failed to update product" });
     }
   });
 
-  app.delete("/api/seller/products/:productId", async (req, res) => {
+  app.delete("/api/seller/products/:productId", requireApprovedSeller, async (req, res) => {
     try {
-      const productId = parseInt(req.params.productId);
-      const success = await storage.deleteProduct(productId);
-      if (!success) {
+      const product = await ownProduct(req, res);
+      if (!product) {
         return res.status(404).json({ message: "Product not found" });
       }
+      await storage.deleteProduct(product.id);
       res.json({ message: "Product deleted successfully" });
     } catch (error) {
       res.status(500).json({ message: "Failed to delete product" });
     }
   });
 
-  // Seller order management
-  app.put("/api/seller/orders/:orderId/status", async (req, res) => {
+  // Seller order management: only orders that contain the seller's products
+  app.put("/api/seller/orders/:orderId/status", requireApprovedSeller, async (req, res) => {
     try {
       const orderId = parseInt(req.params.orderId);
-      const { status } = req.body;
-      const order = await storage.updateOrderStatus(orderId, status);
+      const user = currentUser(res);
+      const allowed = user.role === "admin" || (await storage.getOrdersBySeller(user.id)).some((order) => order.id === orderId);
+      const order = allowed ? await storage.updateOrderStatus(orderId, req.body.status) : undefined;
       if (!order) {
         return res.status(404).json({ message: "Order not found" });
       }
@@ -432,7 +580,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put("/api/products/:id", async (req, res) => {
+  app.put("/api/products/:id", requireRole("admin"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
       const updates = req.body;
@@ -446,7 +594,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/products", async (req, res) => {
+  app.post("/api/products", requireRole("admin"), async (req, res) => {
     try {
       const productData = insertProductSchema.parse(req.body);
       const product = await storage.createProduct(productData);
@@ -460,7 +608,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.delete("/api/products/:id", async (req, res) => {
+  app.delete("/api/products/:id", requireRole("admin"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
       const success = await storage.deleteProduct(id);
@@ -473,55 +621,96 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
+  // Cart
+  app.get("/api/cart", async (req, res) => {
+    try {
+      res.json(req.session.cartId ? await storage.getCartItems(req.session.cartId) : []);
+    } catch (error) {
+      res.status(500).json({ message: "Failed to fetch cart items" });
+    }
+  });
+
+  app.post("/api/cart", async (req, res) => {
+    try {
+      const input = cartInput.safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid cart item data");
+      if (!(await storage.getProduct(input.data.productId))) {
+        return res.status(404).json({ message: "Product not found" });
+      }
+      req.session.cartId ??= randomUUID();
+      res.json(await storage.addToCart({ ...input.data, sessionId: req.session.cartId }));
+    } catch (error) {
+      res.status(500).json({ message: "Failed to add item to cart" });
+    }
+  });
+
   app.put("/api/cart/:id", async (req, res) => {
     try {
-      const id = parseInt(req.params.id);
-      const { quantity } = req.body;
-      const cartItem = await storage.updateCartItemQuantity(id, quantity);
-      if (!cartItem) {
+      const quantity = cartInput.shape.quantity.safeParse(req.body.quantity);
+      if (!quantity.success) return badRequest(res, quantity.error, "Invalid quantity");
+      const item = await ownCartItem(req);
+      if (!item) {
         return res.status(404).json({ message: "Cart item not found" });
       }
-      res.json(cartItem);
+      res.json(await storage.updateCartItemQuantity(item.id, quantity.data));
     } catch (error) {
       res.status(500).json({ message: "Failed to update cart item" });
     }
   });
 
+  app.delete("/api/cart", async (req, res) => {
+    try {
+      if (req.session.cartId) await storage.clearCart(req.session.cartId);
+      res.json({ message: "Cart cleared" });
+    } catch (error) {
+      res.status(500).json({ message: "Failed to clear cart" });
+    }
+  });
+
   app.delete("/api/cart/:id", async (req, res) => {
     try {
-      const id = parseInt(req.params.id);
-      const success = await storage.removeFromCart(id);
-      if (!success) {
+      const item = await ownCartItem(req);
+      if (!item) {
         return res.status(404).json({ message: "Cart item not found" });
       }
+      await storage.removeFromCart(item.id);
       res.json({ message: "Item removed from cart" });
     } catch (error) {
       res.status(500).json({ message: "Failed to remove item from cart" });
     }
   });
 
-  app.post("/api/orders", async (req: any, res) => {
+  // Orders: the buyer, prices and total come from the server, never from the request
+  app.post("/api/orders", requireAuth, async (req, res) => {
     try {
-      const orderData = req.body;
-      
-      // Extract items from order data
-      const items = orderData.items || [];
-      
-      // Get user ID from session or use default
-      const userId = req.session?.user?.id || orderData.userId || 1;
-      
-      // Create order object with required fields
-      const order = {
-        userId: userId,
-        totalAmount: orderData.total.toString(),
-        status: "pending" as const,
-        shippingAddress: JSON.stringify(orderData.shippingAddress),
-        paymentMethod: orderData.paymentMethod,
-        paymentStatus: "pending" as const,
-        notes: orderData.orderNotes || null
-      };
-      
-      const createdOrder = await storage.createOrder(order, items);
+      const input = orderInput.safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid order data");
+
+      const items: Omit<InsertOrderItem, "orderId">[] = [];
+      let subtotal = 0;
+      for (const { productId, quantity } of input.data.items) {
+        const product = await storage.getProduct(productId);
+        if (!product) return res.status(400).json({ message: `Product ${productId} is not available` });
+        const lineTotal = Number(product.price) * quantity;
+        subtotal += lineTotal;
+        items.push({
+          productId,
+          quantity,
+          sellerId: product.sellerId ?? 1, // Default to first seller if no sellerId
+          unitPrice: product.price,
+          totalPrice: lineTotal.toFixed(2),
+        });
+      }
+
+      const createdOrder = await storage.createOrder({
+        userId: currentUser(res).id,
+        totalAmount: orderTotal(subtotal),
+        status: "pending",
+        shippingAddress: JSON.stringify(input.data.shippingAddress),
+        paymentMethod: input.data.paymentMethod,
+        paymentStatus: "pending",
+        notes: input.data.orderNotes || null,
+      }, items);
       res.json(createdOrder);
     } catch (error) {
       console.error("Order creation error:", error);
@@ -529,30 +718,21 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/orders", async (req, res) => {
+  app.get("/api/orders", requireAuth, async (req, res) => {
     try {
-      const { userId } = req.query;
-      const orders = await storage.getOrders(userId ? parseInt(userId as string) : undefined);
-      res.json(orders);
+      const user = currentUser(res);
+      const requested = req.query.userId ? Number(req.query.userId) : undefined;
+      res.json(await storage.getOrders(user.role === "admin" ? requested : user.id));
     } catch (error) {
       res.status(500).json({ message: "Failed to fetch orders" });
     }
   });
 
   // Get orders for a specific user with full details
-  app.get("/api/orders/user/:userId", async (req, res) => {
+  app.get("/api/orders/user/:userId", requireSelfOrAdmin("userId"), async (req, res) => {
     try {
-      const userId = parseInt(req.params.userId);
-      const orders = await storage.getOrders(userId);
-      
-      // Get full order details with items
-      const ordersWithItems = await Promise.all(
-        orders.map(async (order) => {
-          const fullOrder = await storage.getOrder(order.id);
-          return fullOrder;
-        })
-      );
-      
+      const orders = await storage.getOrders(parseInt(req.params.userId));
+      const ordersWithItems = await Promise.all(orders.map((order) => storage.getOrder(order.id)));
       res.json(ordersWithItems.filter(Boolean));
     } catch (error) {
       res.status(500).json({ message: "Failed to fetch user orders" });
@@ -560,21 +740,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Reorder endpoint
-  app.post("/api/orders/:id/reorder", async (req, res) => {
+  app.post("/api/orders/:id/reorder", requireAuth, async (req, res) => {
     try {
-      const orderId = parseInt(req.params.id);
-      const order = await storage.getOrder(orderId);
-      
+      const order = await ownOrder(req, res);
       if (!order) {
         return res.status(404).json({ message: "Order not found" });
       }
 
       // Add all items from the order to cart
+      req.session.cartId ??= randomUUID();
       for (const item of order.items) {
         await storage.addToCart({
           productId: item.productId,
           quantity: item.quantity,
-          userId: order.userId
+          sessionId: req.session.cartId
         });
       }
 
@@ -584,22 +763,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/orders/:id/status", async (req, res) => {
+  app.get("/api/orders/:id/status", requireAuth, async (req, res) => {
     try {
-      const id = parseInt(req.params.id);
-      const { status } = req.body;
-      const order = await storage.updateOrderStatus(id, status);
+      const order = await ownOrder(req, res);
       if (!order) {
         return res.status(404).json({ message: "Order not found" });
       }
-      res.json(order);
+      res.json({ id: order.id, status: order.status });
     } catch (error) {
-      res.status(500).json({ message: "Failed to update order status" });
+      res.status(500).json({ message: "Failed to fetch order status" });
     }
   });
-  
+
   // Reviews
-  app.get("/api/reviews/user/:userId", async (req, res) => {
+  app.get("/api/reviews/user/:userId", requireSelfOrAdmin("userId"), async (req, res) => {
     try {
       const userId = parseInt(req.params.userId);
       const reviews = await storage.getReviewsByUser(userId);
@@ -609,86 +786,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/reviews", async (req, res) => {
-    try {
-      const { productId, userId, rating, comment } = req.body;
-      
-      // Get product to find sellerId
-      const product = await storage.getProduct(productId);
-      if (!product) {
-        return res.status(404).json({ message: "Product not found" });
-      }
-      
-      const review = await storage.createReview({
-        productId,
-        userId,
-        sellerId: product.sellerId || 1, // Default to first seller if no sellerId
-        rating,
-        comment
-      });
-      res.json(review);
-    } catch (error) {
-      res.status(500).json({ message: "Failed to create review" });
-    }
-  });
-
-  app.post("/api/auth/register", async (req, res) => {
-    try {
-      const userData = insertUserSchema.parse(req.body);
-      const user = await storage.createUser(userData);
-      res.json({ user: { id: user.id, username: user.username, email: user.email, role: user.role } });
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        res.status(400).json({ message: "Invalid user data", errors: error.errors });
-      } else {
-        res.status(500).json({ message: "Failed to register user" });
-      }
-    }
-  });
-
-  app.post("/api/auth/login", async (req, res) => {
-    try {
-      const { email, password } = req.body;
-      const user = await storage.authenticateUser(email, password);
-      if (!user) {
-        return res.status(401).json({ message: "Invalid credentials" });
-      }
-      res.json({ user: { id: user.id, username: user.username, email: user.email, role: user.role } });
-    } catch (error) {
-      res.status(500).json({ message: "Failed to login" });
-    }
-  });
-
-  // Cart
-  app.get("/api/cart", async (req, res) => {
-    try {
-      const { sessionId, userId } = req.query;
-      const cartItems = await storage.getCartItems(
-        sessionId as string,
-        userId ? parseInt(userId as string) : undefined
-      );
-      res.json(cartItems);
-    } catch (error) {
-      res.status(500).json({ message: "Failed to fetch cart items" });
-    }
-  });
-
-  app.post("/api/cart", async (req, res) => {
-    try {
-      const cartItemData = insertCartItemSchema.parse(req.body);
-      const cartItem = await storage.addToCart(cartItemData);
-      res.json(cartItem);
-    } catch (error) {
-      if (error instanceof z.ZodError) {
-        res.status(400).json({ message: "Invalid cart item data", errors: error.errors });
-      } else {
-        res.status(500).json({ message: "Failed to add item to cart" });
-      }
-    }
-  });
+  app.post("/api/reviews", requireAuth, createReview);
 
   // Customer Profile Routes
-  app.get("/api/customer/profile/:id", async (req, res) => {
+  app.get("/api/customer/profile/:id", requireSelfOrAdmin("id"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
       const user = await storage.getUser(id);
@@ -718,21 +819,22 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put("/api/customer/profile/:id", async (req, res) => {
+  app.put("/api/customer/profile/:id", requireSelfOrAdmin("id"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
-      const updates = req.body;
-      const user = await storage.updateUser(id, { ...updates, updatedAt: new Date() });
+      const input = profileInput.safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid profile data");
+      const user = await storage.updateUser(id, input.data);
       if (!user) {
         return res.status(404).json({ message: "User not found" });
       }
-      res.json(user);
+      res.json(toSafeUser(user));
     } catch (error) {
       res.status(500).json({ message: "Failed to update profile" });
     }
   });
 
-  app.get("/api/customer/orders/:userId", async (req, res) => {
+  app.get("/api/customer/orders/:userId", requireSelfOrAdmin("userId"), async (req, res) => {
     try {
       const userId = parseInt(req.params.userId);
       const orders = await storage.getOrders(userId);
@@ -748,17 +850,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/customer/reviews", async (req, res) => {
-    try {
-      const reviewData = req.body;
-      const review = await storage.createReview(reviewData);
-      res.json(review);
-    } catch (error) {
-      res.status(500).json({ message: "Failed to create review" });
-    }
-  });
+  app.post("/api/customer/reviews", createReview);
 
-  app.get("/api/customer/reviews/:userId", async (req, res) => {
+  app.get("/api/customer/reviews/:userId", requireSelfOrAdmin("userId"), async (req, res) => {
     try {
       const userId = parseInt(req.params.userId);
       const reviews = await storage.getReviewsByUser(userId);
@@ -769,7 +863,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   });
 
   // Enhanced Seller Routes  
-  app.get("/api/seller/profile/:id", async (req, res) => {
+  app.get("/api/seller/profile/:id", requireSelfOrAdmin("id"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
       const user = await storage.getUser(id);
@@ -807,65 +901,38 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.put("/api/seller/profile/:id", async (req, res) => {
+  app.put("/api/seller/profile/:id", requireSelfOrAdmin("id"), async (req, res) => {
     try {
       const id = parseInt(req.params.id);
-      const updates = req.body;
-      const user = await storage.updateUser(id, { ...updates, updatedAt: new Date() });
+      const input = profileInput.safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid profile data");
+      const user = await storage.updateUser(id, input.data);
       if (!user) {
         return res.status(404).json({ message: "User not found" });
       }
-      res.json(user);
+      res.json(toSafeUser(user));
     } catch (error) {
       res.status(500).json({ message: "Failed to update seller profile" });
     }
   });
 
-  app.get("/api/seller/products/:sellerId", async (req, res) => {
-    try {
-      const sellerId = parseInt(req.params.sellerId);
-      const products = await storage.getProductsBySeller(sellerId);
-      res.json(products);
-    } catch (error) {
-      res.status(500).json({ message: "Failed to fetch seller products" });
-    }
-  });
-
-  app.get("/api/seller/orders/:sellerId", async (req, res) => {
-    try {
-      const sellerId = parseInt(req.params.sellerId);
-      const orders = await storage.getOrdersBySeller(sellerId);
-      res.json(orders);
-    } catch (error) {
-      res.status(500).json({ message: "Failed to fetch seller orders" });
-    }
-  });
-
-  app.get("/api/seller/reviews/:sellerId", async (req, res) => {
-    try {
-      const sellerId = parseInt(req.params.sellerId);
-      const reviews = await storage.getReviews(undefined, sellerId);
-      res.json(reviews);
-    } catch (error) {
-      res.status(500).json({ message: "Failed to fetch seller reviews" });
-    }
-  });
-
-  app.post("/api/seller/reviews/:reviewId/reply", async (req, res) => {
+  app.post("/api/seller/reviews/:reviewId/reply", requireApprovedSeller, async (req, res) => {
     try {
       const reviewId = parseInt(req.params.reviewId);
-      const { sellerReply } = req.body;
-      const review = await storage.updateReview(reviewId, { sellerReply });
-      if (!review) {
+      const sellerReply = text(2000).min(1).safeParse(req.body.sellerReply);
+      if (!sellerReply.success) return badRequest(res, sellerReply.error, "Invalid reply");
+      const user = currentUser(res);
+      const reviews = await storage.getReviews(undefined, user.role === "admin" ? undefined : user.id);
+      if (!reviews.some((review) => review.id === reviewId)) {
         return res.status(404).json({ message: "Review not found" });
       }
-      res.json(review);
+      res.json(await storage.updateReview(reviewId, { sellerReply: sellerReply.data }));
     } catch (error) {
       res.status(500).json({ message: "Failed to reply to review" });
     }
   });
 
-  app.get("/api/seller/analytics/:sellerId", async (req, res) => {
+  app.get("/api/seller/analytics/:sellerId", requireSelfOrAdmin("sellerId"), async (req, res) => {
     try {
       const sellerId = parseInt(req.params.sellerId);
       const products = await storage.getProductsBySeller(sellerId);
@@ -904,7 +971,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.get("/api/seller/promotions/:sellerId", async (req, res) => {
+  app.get("/api/seller/promotions/:sellerId", requireSelfOrAdmin("sellerId"), async (req, res) => {
     try {
       const sellerId = parseInt(req.params.sellerId);
       const promotions = await storage.getPromotions(sellerId);
@@ -914,11 +981,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
     }
   });
 
-  app.post("/api/seller/promotions", async (req, res) => {
+  app.post("/api/seller/promotions", requireApprovedSeller, async (req, res) => {
     try {
-      const promotionData = req.body;
-      const promotion = await storage.createPromotion(promotionData);
-      res.json(promotion);
+      const input = promotionInput.safeParse(req.body);
+      if (!input.success) return badRequest(res, input.error, "Invalid promotion data");
+      const { title, ...data } = input.data;
+      const name = data.name ?? title;
+      if (!name) return res.status(400).json({ message: "Promotion name is required" });
+      res.json(await storage.createPromotion({ ...data, name, sellerId: currentUser(res).id }));
     } catch (error) {
       res.status(500).json({ message: "Failed to create promotion" });
     }

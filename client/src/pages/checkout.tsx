@@ -61,12 +61,7 @@ interface CheckoutFormData {
 }
 
 export default function CheckoutPage() {
-  const [, setLocation] = useLocation();
-  const { user, isAuthenticated, loading } = useAuth();
-  const { items: cartItems, getCartTotal, clearCart } = useCart();
-  const { toast } = useToast();
-  const [currentStep, setCurrentStep] = useState(1);
-  const [isProcessing, setIsProcessing] = useState(false);
+  const { isAuthenticated, loading } = useAuth();
 
   // Show loading during auth check
   if (loading) {
@@ -79,8 +74,34 @@ export default function CheckoutPage() {
     );
   }
 
-  // Allow checkout regardless of authentication status
-  // Guest users can also checkout
+  // Every order belongs to an account, so the server rejects guest orders
+  if (!isAuthenticated) {
+    return (
+      <div className="container mx-auto px-4 py-8">
+        <Card>
+          <CardContent className="text-center py-12">
+            <UserCheck className="w-16 h-16 text-gray-400 mx-auto mb-4" />
+            <h2 className="text-2xl font-bold mb-2">Sign in to check out</h2>
+            <p className="text-gray-600 mb-6">Your cart will still be here after you sign in or create an account.</p>
+            <Button asChild>
+              <Link href="/auth">Sign in</Link>
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  return <CheckoutForm />;
+}
+
+function CheckoutForm() {
+  const [, setLocation] = useLocation();
+  const { user } = useAuth();
+  const { items: cartItems, getCartTotal, clearCart } = useCart();
+  const { toast } = useToast();
+  const [currentStep, setCurrentStep] = useState(1);
+  const [isProcessing, setIsProcessing] = useState(false);
 
   // Redirect if cart is empty (add demo items for testing)
   if (cartItems.length === 0) {
@@ -151,12 +172,10 @@ export default function CheckoutPage() {
   const { data: addresses = [] } = useQuery({
     queryKey: ["customer-addresses"],
     queryFn: async () => {
-      if (!isAuthenticated) return [];
       const response = await fetch("/api/customer/addresses");
       if (!response.ok) throw new Error("Failed to fetch addresses");
       return response.json();
-    },
-    enabled: isAuthenticated
+    }
   });
 
   // Calculate totals
@@ -182,11 +201,7 @@ export default function CheckoutPage() {
         title: "Order Placed Successfully!",
         description: `Your order has been confirmed.`
       });
-      if (isAuthenticated) {
-        setLocation(`/customer/orders`);
-      } else {
-        setLocation(`/`);
-      }
+      setLocation(`/customer/orders`);
     },
     onError: () => {
       toast({
@@ -215,18 +230,12 @@ export default function CheckoutPage() {
       const orderData = {
         items: cartItems.map(item => ({
           productId: item.productId,
-          quantity: item.quantity,
-          price: parseFloat(item.product.price)
+          quantity: item.quantity
         })),
         shippingAddress: formData.shippingAddress,
         billingAddress: formData.sameAsShipping ? formData.shippingAddress : formData.billingAddress,
         paymentMethod: formData.paymentMethod,
-        subtotal,
-        shipping,
-        tax,
-        total,
-        orderNotes: formData.orderNotes,
-        userId: user?.id || null
+        orderNotes: formData.orderNotes
       };
 
       placeOrderMutation.mutate(orderData);
@@ -293,19 +302,6 @@ export default function CheckoutPage() {
         </Button>
         <h1 className="text-3xl font-bold">Checkout</h1>
         
-        {/* Guest Checkout Notice */}
-        {!isAuthenticated && (
-          <div className="mt-4 p-4 bg-blue-50 border border-blue-200 rounded-lg">
-            <div className="flex items-center gap-2 text-blue-800">
-              <UserCheck className="w-5 h-5" />
-              <span className="font-medium">Guest Checkout</span>
-            </div>
-            <p className="text-blue-700 text-sm mt-1">
-              You are checking out as a guest. 
-              <Link href="/auth" className="underline ml-1">Sign in</Link> to access your order history and faster checkout.
-            </p>
-          </div>
-        )}
       </div>
 
       {/* Progress Steps */}

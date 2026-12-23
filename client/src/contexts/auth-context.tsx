@@ -1,4 +1,6 @@
 import * as React from 'react';
+import type { SafeUser } from '@shared/schema';
+import { queryClient } from '@/lib/queryClient';
 
 const { createContext, useContext, useState, useEffect } = React;
 
@@ -11,29 +13,21 @@ export interface User {
   phoneNumber?: string;
   avatar?: string;
   role: string;
-  isEmailVerified: boolean;
   companyName?: string;
   companyLogo?: string;
   isSellerApproved: boolean;
   createdAt: string;
 }
 
-export interface AuthResponse {
-  token: string;
-  user: User;
-  expiresAt: string;
-}
-
 interface AuthContextType {
   user: User | null;
-  token: string | null;
   isAuthenticated: boolean;
   isAdmin: boolean;
   isSeller: boolean;
   isCustomer: boolean;
-  login: (email: string, password: string) => Promise<AuthResponse>;
-  register: (data: RegisterData) => Promise<AuthResponse>;
-  logout: () => void;
+  login: (email: string, password: string) => Promise<User>;
+  register: (data: RegisterData) => Promise<User>;
+  logout: () => Promise<void>;
   updateProfile: (data: UpdateProfileData) => Promise<User>;
   loading: boolean;
 }
@@ -59,6 +53,35 @@ export interface UpdateProfileData {
   companyLogo?: string;
 }
 
+// The server knows who is signed in; the browser only holds an HttpOnly session cookie
+function toUser(user: SafeUser): User {
+  return {
+    id: user.id,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    email: user.email,
+    username: user.username,
+    phoneNumber: user.phone ?? undefined,
+    avatar: user.profileImage ?? undefined,
+    role: user.role,
+    companyName: user.companyName ?? undefined,
+    companyLogo: user.companyLogo ?? undefined,
+    isSellerApproved: !!user.isApproved,
+    createdAt: String(user.createdAt ?? ''),
+  };
+}
+
+async function sendJson(method: 'POST' | 'PUT', url: string, body: unknown, fallbackMessage: string) {
+  const response = await fetch(url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.message || fallbackMessage);
+  return data;
+}
+
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const useAuth = () => {
@@ -71,145 +94,70 @@ export const useAuth = () => {
 
 export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
   const [user, setUser] = useState<User | null>(null);
-  const [token, setToken] = useState<string | null>(localStorage.getItem('auth_token'));
   const [loading, setLoading] = useState(true);
 
-  const isAuthenticated = !!user && !!token;
+  const isAuthenticated = !!user;
   const isAdmin = user?.role === 'admin';
   const isSeller = user?.role === 'seller';
   const isCustomer = user?.role === 'customer';
 
   useEffect(() => {
-    if (token) {
-      // Try to get user from localStorage
-      const storedUser = localStorage.getItem('auth_user');
-      if (storedUser) {
-        try {
-          setUser(JSON.parse(storedUser));
-        } catch (error) {
-          console.error('Error parsing stored user:', error);
-          localStorage.removeItem('auth_token');
-          localStorage.removeItem('auth_user');
-          setToken(null);
-        }
-      }
-    }
-    setLoading(false);
-  }, [token]);
-
-  const login = async (email: string, password: string): Promise<AuthResponse> => {
-    try {
-      const response = await fetch('/api/auth/login', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ email, password }),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.message || 'Login failed');
-      }
-
-      const authData = await response.json();
-      const user = authData.user;
-      
-      // Create a mock token and auth response for compatibility
-      const mockAuthResponse: AuthResponse = {
-        token: `mock_token_${user.id}_${Date.now()}`,
-        user: user,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() // 24 hours
-      };
-      
-      setToken(mockAuthResponse.token);
-      setUser(user);
-      localStorage.setItem('auth_token', mockAuthResponse.token);
-      localStorage.setItem('auth_user', JSON.stringify(user));
-      
-      return mockAuthResponse;
-    } catch (error) {
-      console.error('Login error:', error);
-      throw error;
-    }
-  };
-
-  const register = async (data: RegisterData): Promise<AuthResponse> => {
-    try {
-      const response = await fetch('/api/auth/register', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(data),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.message || 'Registration failed');
-      }
-
-      const authData = await response.json();
-      const user = authData.user;
-      
-      // Create a mock token and auth response for compatibility
-      const mockAuthResponse: AuthResponse = {
-        token: `mock_token_${user.id}_${Date.now()}`,
-        user: user,
-        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() // 24 hours
-      };
-      
-      setToken(mockAuthResponse.token);
-      setUser(user);
-      localStorage.setItem('auth_token', mockAuthResponse.token);
-      localStorage.setItem('auth_user', JSON.stringify(user));
-      
-      return mockAuthResponse;
-    } catch (error) {
-      console.error('Registration error:', error);
-      throw error;
-    }
-  };
-
-  const logout = () => {
-    setUser(null);
-    setToken(null);
+    // Left over from the old browser-only sign-in
     localStorage.removeItem('auth_token');
     localStorage.removeItem('auth_user');
+
+    const controller = new AbortController();
+    fetch('/api/auth/me', { signal: controller.signal })
+      .then(async (response) => {
+        if (response.ok) setUser(toUser((await response.json()).user));
+        setLoading(false);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        console.error('Session check error:', error);
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
+
+  const login = async (email: string, password: string): Promise<User> => {
+    const data = await sendJson('POST', '/api/auth/login', { email, password }, 'Login failed');
+    const signedIn = toUser(data.user);
+    setUser(signedIn);
+    return signedIn;
   };
 
-  const updateProfile = async (data: UpdateProfileData): Promise<User> => {
+  const register = async (input: RegisterData): Promise<User> => {
+    const data = await sendJson('POST', '/api/auth/register', input, 'Registration failed');
+    const signedIn = toUser(data.user);
+    setUser(signedIn);
+    return signedIn;
+  };
+
+  const logout = async () => {
+    await sendJson('POST', '/api/auth/logout', {}, 'Logout failed');
+    setUser(null);
+    // Do not show the previous user's data to the next one
+    await queryClient.resetQueries();
+  };
+
+  const updateProfile = async ({ phoneNumber, avatar, ...input }: UpdateProfileData): Promise<User> => {
     if (!user) {
       throw new Error('No user logged in');
     }
-
-    try {
-      const response = await fetch(`/api/users/${user.id}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(data),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.message || 'Profile update failed');
-      }
-
-      const updatedUser = await response.json();
-      setUser(updatedUser);
-      localStorage.setItem('auth_user', JSON.stringify(updatedUser));
-      return updatedUser;
-    } catch (error) {
-      console.error('Profile update error:', error);
-      throw error;
-    }
+    const data = await sendJson(
+      'PUT',
+      `/api/customer/profile/${user.id}`,
+      { ...input, phone: phoneNumber, profileImage: avatar },
+      'Profile update failed',
+    );
+    const updatedUser = toUser(data);
+    setUser(updatedUser);
+    return updatedUser;
   };
 
   const value: AuthContextType = {
     user,
-    token,
     isAuthenticated,
     isAdmin,
     isSeller,
