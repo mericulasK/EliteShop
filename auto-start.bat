@@ -5,7 +5,7 @@ REM Bu script Windows açılışında otomatik olarak EliteShop'u başlatır
 echo EliteShop Otomatik Başlatma Scripti Başlıyor...
 
 REM Proje dizinine git
-cd /d "d:\Visual Studio_Projects\ElegantCommerce"
+cd /d "%~dp0"
 
 REM PM2 daemon'ı başlat (eğer çalışmıyorsa)
 echo PM2 daemon kontrol ediliyor...

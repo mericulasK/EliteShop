@@ -20,7 +20,7 @@ echo Setting up auto-start for EliteShop...
 echo.
 
 REM Create the task using schtasks command
-schtasks /create /tn "EliteShop Auto-Start" /tr "powershell.exe -ExecutionPolicy Bypass -File \"D:\Visual Studio_Projects\ElegantCommerce\startup-windows.ps1\"" /sc onstart /ru SYSTEM /rl HIGHEST /delay 0002:00
+schtasks /create /tn "EliteShop Auto-Start" /tr "powershell.exe -ExecutionPolicy Bypass -File \"%~dp0startup-windows.ps1\"" /sc onstart /ru SYSTEM /rl HIGHEST /delay 0002:00
 
 if %errorlevel% equ 0 (
     echo ✅ Auto-start task created successfully!

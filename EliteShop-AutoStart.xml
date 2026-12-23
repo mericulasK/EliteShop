@@ -38,8 +38,8 @@
   </Settings>
   <Actions>
     <Exec>
-      <Command>d:\Visual Studio_Projects\ElegantCommerce\auto-start.bat</Command>
-      <WorkingDirectory>d:\Visual Studio_Projects\ElegantCommerce</WorkingDirectory>
+      <Command>D:\Dev\02-Projects\03-eliteshop\auto-start.bat</Command>
+      <WorkingDirectory>D:\Dev\02-Projects\03-eliteshop</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>

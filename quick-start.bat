@@ -1,6 +1,6 @@
 @echo off
 echo Quick Starting EliteShop (Already Built)...
-cd /d "d:\Visual Studio_Projects\ElegantCommerce"
+cd /d "%~dp0"
 
 call pm2 start ecosystem.config.cjs --env production
 if %errorlevel% neq 0 (

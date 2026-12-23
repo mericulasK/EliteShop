@@ -1,6 +1,6 @@
 @echo off
 echo Building and Starting EliteShop Production Server...
-cd /d "d:\Visual Studio_Projects\ElegantCommerce"
+cd /d "%~dp0"
 
 echo [1/3] Building project...
 call npm run build

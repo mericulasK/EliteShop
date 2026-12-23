@@ -17,7 +17,7 @@ try {
     Write-Log "Starting EliteShop Auto-Startup..."
     
     # Set working directory
-    Set-Location "D:\Visual Studio_Projects\ElegantCommerce"
+    Set-Location -LiteralPath $PSScriptRoot
     
     # Wait for system to fully load
     if (-not $Silent) {

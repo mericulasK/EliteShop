@@ -1,6 +1,6 @@
 @echo off
 echo Starting EliteShop Production Server...
-cd /d "d:\Visual Studio_Projects\ElegantCommerce"
+cd /d "%~dp0"
 
 REM Kill any existing processes on port 3001
 echo Checking for existing processes on port 3001...

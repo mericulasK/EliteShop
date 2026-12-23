@@ -5,7 +5,7 @@ REM This script automatically starts the application when Windows boots
 echo [%date% %time%] Starting EliteShop Auto-Startup...
 
 REM Set working directory
-cd /d "D:\Visual Studio_Projects\ElegantCommerce"
+cd /d "D:\Dev\02-Projects\03-eliteshop"
 
 REM Wait for system to fully load
 timeout /t 30 /nobreak >nul
