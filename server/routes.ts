@@ -6,6 +6,7 @@ import { seedDatabase } from "./seed";
 import {
   currentUser, registerAuthRoutes, requireApprovedSeller, requireAuth, requireRole, requireSelfOrAdmin, setupAuth,
 } from "./auth";
+import { isDevelopment } from "./environment";
 import { toSafeUser } from "./password";
 import { insertProductSchema, insertUserSchema, type InsertOrderItem } from "@shared/schema";
 import type { Request, Response } from "express";
@@ -149,6 +150,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Seed Database
   app.post("/api/seed", requireRole("admin"), async (req, res) => {
+    if (!isDevelopment()) return res.status(404).json({ message: "Not found" });
     try {
       await seedDatabase();
       res.json({ message: "Database seeded successfully" });

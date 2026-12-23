@@ -1,9 +1,11 @@
 import { db } from "./db";
 import { categories, products, users } from "@shared/schema";
 import { eq } from "drizzle-orm";
+import { isDevelopment } from "./environment";
 import { hashPassword } from "./password";
 
 export async function seedDatabase() {
+  if (!isDevelopment()) throw new Error("Demo data can only be seeded in development");
   console.log("Seeding database...");
 
   // Clear existing data
@@ -739,7 +741,8 @@ export async function seedDatabase() {
   };
 }
 
-// Run seeding if this file is executed directly
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Run seeding if this file is executed directly. The file name is checked because
+// the production bundle contains this code too and must not seed on startup.
+if (/[\\/]seed\.ts$/.test(process.argv[1] ?? "")) {
   seedDatabase().catch(console.error);
 }

@@ -7,6 +7,7 @@ import {
   type OrderWithItems, type ProductWithReviews, type UserWithStats
 } from "@shared/schema";
 import { db } from "./db";
+import { isDevelopment, readAdminAccount } from "./environment";
 import { hashPassword, toSafeUser, verifyPassword } from "./password";
 import { eq, and, or, ilike, desc, count, sum, sql } from "drizzle-orm";
 
@@ -133,7 +134,9 @@ export class MemStorage implements StorageInterface {
   }
 
   private initializeSampleData() {
-    // Demo Users
+    const development = isDevelopment();
+
+    // Demo Users (development only)
     const demoUsers: Omit<User, 'id'>[] = [
       {
         username: "admin",
@@ -265,8 +268,26 @@ export class MemStorage implements StorageInterface {
       }
     ];
 
-    // Add demo users to storage
-    demoUsers.forEach(userData => {
+    const initialUsers = development
+      ? demoUsers
+      : [{
+          ...readAdminAccount(demoUsers.map(user => user.password)),
+          username: "admin",
+          role: "admin" as const,
+          firstName: "Store",
+          lastName: "Admin",
+          profileImage: null,
+          phone: null,
+          address: null,
+          isApproved: true,
+          companyName: null,
+          companyLogo: null,
+          createdAt: new Date(),
+          updatedAt: new Date()
+        }];
+
+    // Add initial users to storage
+    initialUsers.forEach(userData => {
       const user: User = {
         id: this.currentUserId++,
         ...userData,
@@ -687,11 +708,12 @@ export class MemStorage implements StorageInterface {
 
     products.forEach(product => {
       const id = this.currentProductId++;
-      this.products.set(id, { ...product, id });
+      // The demo sellers do not exist outside development, so the admin owns the catalogue there
+      this.products.set(id, { ...product, id, sellerId: development ? product.sellerId : 1 });
     });
 
     // Add demo orders for sellers
-    this.addDemoOrders();
+    if (development) this.addDemoOrders();
   }
 
   // Add demo orders method

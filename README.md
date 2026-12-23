@@ -40,7 +40,9 @@ EliteShop is a comprehensive, full-stack e-commerce platform that delivers compl
 - **Seller Dashboard**: [http://localhost:3001/seller](http://localhost:3001/seller)
 - **API Endpoints**: `http://localhost:3001/api/*`
 
-### 🔐 Demo Accounts - All Verified Working ✅
+### 🔐 Demo Accounts (development only)
+
+These accounts exist only with `npm run dev`, because their passwords are public. In production the admin account is created from `ADMIN_EMAIL` and `ADMIN_PASSWORD` (at least 12 characters) in `.env`, and the server does not start without them.
 
 #### � **ADMIN ACCESS**
 ```
