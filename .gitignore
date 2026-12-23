@@ -20,3 +20,8 @@ backend/*/*.json
 !backend/*/appsettings*.json
 !backend/*/launchSettings.json
 !backend/*/package*.json
+
+# Environment files (secrets)
+.env
+.env.*
+!.env.example
